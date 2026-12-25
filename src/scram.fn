@@ -1,0 +1,323 @@
+package scram
+
+import basex
+import kdf
+import octets
+import std.bytes
+import std.concurrent
+import std.format
+import std.parse
+import std.text
+import vec
+
+// What a login is bound to.
+struct Link {
+    // Names the way, such as `tls-server-end-point`.
+    Name String
+    // Holds what both sides know about the connection. For the way above it
+    // is the digest of the certificate of the server.
+    Data octets.Octets
+}
+
+// Binds a login to the TLS connection below it, so that nobody can stand
+// between the two sides.
+enum Binding {
+    // The client cannot bind.
+    None
+    // The client could bind, but the server has not offered it. When the
+    // server did, it notices that somebody has changed the offer.
+    Unoffered
+    // Binds with data of the connection.
+    Bound(link Link)
+}
+
+fn copyBinding(from Binding) Binding {
+    match from {
+        None: .None
+        Unoffered: .Unoffered
+        Bound(link): .Bound(
+            link = Link { Name = text.Copy(link.Name) Data = link.Data.Copy() }
+        )
+    }
+}
+
+// Returns what a client says first about the binding.
+fn headerOf(binding Binding) String {
+    match binding {
+        None: "n,,"
+        Unoffered: "y,,"
+        Bound(link): "p=" + link.Name + ",,"
+    }
+}
+
+fn boundOf(binding Binding) String {
+    encoded(joined(octets.FromText(headerOf(binding)), binding))
+}
+
+fn encoded(data octets.Octets) String {
+    basex.Encode(data, .Base64)
+}
+
+fn random() octets.Octets {
+    const out = bytes.Random(18) else {
+        panic("the system gives no random numbers")
+    }
+    octets.FromBytes(out)
+}
+
+fn isSame(left octets.Octets, right octets.Octets) bool {
+    const first = left.Bytes()
+    const second = right.Bytes()
+    bytes.ConstantTimeEqual(first, second)
+}
+
+// Writes a name with the escapes that it needs in a message.
+fn escaped(name String) String {
+    var out = octets.New()
+    const data = octets.FromText(name)
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        at += 1
+        if byte == 44 {
+            out.AddText("=2C")
+            continue
+        }
+        if byte == 61 {
+            out.AddText("=3D")
+            continue
+        }
+        out.Push(byte)
+    }
+    const words = out.Text() else {
+        return ""
+    }
+    words
+}
+
+fn unescaped(name String) Option<String> {
+    var out = octets.New()
+    const data = octets.FromText(name)
+    const comma = octets.FromText("=2C")
+    const equals = octets.FromText("=3D")
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte != 61 {
+            out.Push(byte)
+            at += 1
+            continue
+        }
+        if data.Holds(comma, at) {
+            out.Push(44)
+        } else {
+            if !data.Holds(equals, at) return .None
+            out.Push(61)
+        }
+        at += 3
+    }
+    out.Text()
+}
+
+// Splits a message into its parts, such as `r=abc`.
+fn partsOf(message String) vec.Vec<String> {
+    splitAt(message, 44)
+}
+
+fn splitAt(message String, mark u64) vec.Vec<String> {
+    var out = vec.New<String>()
+    const data = octets.FromText(message)
+    var start usize = 0
+    while start <= data.Len() {
+        var end = data.Len()
+        match data.Find(mark, start) {
+            Some(at): {
+                end = at
+            }
+            None: {}
+        }
+        const part = data.Part(start, end).Text()
+        match part {
+            Some(words): {
+                out.Push($words)
+            }
+            None: {}
+        }
+        start = end + 1
+    }
+    out
+}
+
+// Returns a part of a message when it is the one with this letter.
+fn valueAt(
+    parts vec.Vec<String>,
+    index usize,
+    letter String
+) Option<String> {
+    const part = parts.At(index, text.Copy) else {
+        return .None
+    }
+    if !text.StartsWith(part, letter + "=") return .None
+    const data = octets.FromText(part)
+    data.Part(2, data.Len()).Text()
+}
+
+fn bytesAt(
+    parts vec.Vec<String>,
+    index usize,
+    letter String
+) Option<octets.Octets> {
+    const words = valueAt(parts, index, letter) else {
+        return .None
+    }
+    basex.Decode(words, .Base64)
+}
+
+// What a server keeps of a password. Who reads it can neither log in with it
+// nor see the password, but can start to guess.
+@concurrent.Transferable()
+struct Secret {
+    // Names the digest.
+    Digest kdf.Digest
+    // Holds the salt.
+    Salt octets.Octets
+    // Holds how many rounds it takes to make the key.
+    Rounds u64
+    // Holds what checks the client.
+    StoredKey octets.Octets
+    // Holds what shows the client that the server knows the password too.
+    ServerKey octets.Octets
+
+    // Returns another one with the same contents.
+    fn Copy(self) Secret {
+        Secret {
+            Digest = self.Digest
+            Salt = self.Salt.Copy()
+            Rounds = self.Rounds
+            StoredKey = self.StoredKey.Copy()
+            ServerKey = self.ServerKey.Copy()
+        }
+    }
+
+    // Writes the secret as PostgreSQL does, to keep it.
+    fn Text(self) String {
+        nameOf(self.Digest) + "$" + format.U64(self.Rounds) + ":" +
+            encoded(self.Salt) + "$" + encoded(self.StoredKey) + ":" +
+            encoded(self.ServerKey)
+    }
+
+    // Reports whether a password is the right one, for when it comes in
+    // another way.
+    fn Fits(self, password String) bool {
+        const other = secretWith(
+            self.Digest,
+            prepared(password),
+            self.Salt,
+            self.Rounds
+        )
+        isSame(other.StoredKey, self.StoredKey)
+    }
+}
+
+// Returns the name of the method with a digest, such as `SCRAM-SHA-256`.
+fn nameOf(digest kdf.Digest) String {
+    match digest {
+        SHA1: "SCRAM-SHA-1"
+        SHA256: "SCRAM-SHA-256"
+        SHA384: "SCRAM-SHA-384"
+        SHA512: "SCRAM-SHA-512"
+    }
+}
+
+// Makes the secret of a new password with a random salt. The standards ask
+// for 4096 rounds or more. Each login costs the client as many.
+fn NewSecret(digest kdf.Digest, password String, rounds u64) Secret {
+    secretWith(digest, prepared(password), random(), rounds)
+}
+
+fn secretWith(
+    digest kdf.Digest,
+    password octets.Octets,
+    salt octets.Octets,
+    rounds u64
+) Secret {
+    const size = kdf.Size(digest)
+    const key = kdf.FromPassword(digest, password, salt, rounds, size)
+    const client = kdf.Hmac(digest, key, octets.FromText("Client Key"))
+    Secret {
+        Digest = digest
+        Salt = salt.Copy()
+        Rounds = rounds
+        StoredKey = kdf.Sum(digest, client)
+        ServerKey = kdf.Hmac(digest, key, octets.FromText("Server Key"))
+    }
+}
+
+// Reads a secret that `Text` or PostgreSQL has written.
+fn ParseSecret(value String) Option<Secret> {
+    const parts = splitAt(value, 36)
+    if parts.Len() != 3 return .None
+    const cost = splitAt(partAt(parts, 1), 58)
+    const keys = splitAt(partAt(parts, 2), 58)
+    if cost.Len() != 2 || keys.Len() != 2 return .None
+    const digest = digestNamed(partAt(parts, 0)) else {
+        return .None
+    }
+    const rounds = parse.U64(partAt(cost, 0)) else {
+        return .None
+    }
+    const salt = basex.Decode(partAt(cost, 1), .Base64) else {
+        return .None
+    }
+    const stored = basex.Decode(partAt(keys, 0), .Base64) else {
+        return .None
+    }
+    const server = basex.Decode(partAt(keys, 1), .Base64) else {
+        return .None
+    }
+    const size = kdf.Size(digest)
+    if rounds == 0 || stored.Len() != size || server.Len() != size {
+        return .None
+    }
+    .Some(Secret {
+        Digest = digest
+        Salt = salt
+        Rounds = rounds
+        StoredKey = stored
+        ServerKey = server
+    })
+}
+
+fn partAt(parts vec.Vec<String>, index usize) String {
+    const out = parts.At(index, text.Copy) else {
+        return ""
+    }
+    out
+}
+
+fn digestNamed(name String) Option<kdf.Digest> {
+    if name == "SCRAM-SHA-1" return .Some(.SHA1)
+    if name == "SCRAM-SHA-256" return .Some(.SHA256)
+    if name == "SCRAM-SHA-384" return .Some(.SHA384)
+    if name == "SCRAM-SHA-512" return .Some(.SHA512)
+    .None
+}
+
+fn sign(
+    digest kdf.Digest,
+    key octets.Octets,
+    message String
+) octets.Octets {
+    kdf.Hmac(digest, key, octets.FromText(message))
+}
+
+fn mixed(left octets.Octets, right octets.Octets) octets.Octets {
+    var out = left.Copy()
+    var at usize = 0
+    while at < out.Len() {
+        const byte = out.At(at)
+        out.Set(at, byte ^ right.At(at))
+        at += 1
+    }
+    out
+}

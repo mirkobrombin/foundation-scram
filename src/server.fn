@@ -1,0 +1,172 @@
+package scram
+
+import kdf
+import octets
+import std.concurrent
+import std.format
+import std.text
+
+// The side that keeps the secret. It gives the first message of the client to
+// `Start`, looks up the secret of the `User`, and sends the result of
+// `Challenge`. Then it gives the next message to `Finish`.
+@concurrent.Transferable()
+struct Server {
+    // Holds the name that the client gave. It may be empty.
+    User String
+    binding Binding
+    header String
+    bare String
+    nonce String
+    challenge String
+
+    // Returns the message that asks the client for its proof. For a user that
+    // is not known give `Decoy`, so that nobody can find out names.
+    fn Challenge(&self, secret Secret) String {
+        const out = "r=" + self.nonce + ",s=" + encoded(secret.Salt) +
+            ",i=" + format.U64(secret.Rounds)
+        self.challenge = text.Copy(out)
+        out
+    }
+
+    // Checks the proof, and returns the last message for the client. When it
+    // fails the client may be told `e=invalid-proof`.
+    fn Finish(self, secret Secret, message String) Result<String, String> {
+        const parts = partsOf(message)
+        const bound = bytesAt(parts, 0, "c") else {
+            return .Err("the client has sent something else")
+        }
+        const nonce = valueAt(parts, 1, "r") else {
+            return .Err("the client has sent something else")
+        }
+        const proof = bytesAt(parts, parts.Len() - 1, "p") else {
+            return .Err("the client has sent no proof")
+        }
+        if self.challenge == "" || nonce != self.nonce {
+            return .Err("the client answers to another login")
+        }
+        if !bound.Equal(self.boundData()) {
+            return .Err("the client has another connection")
+        }
+        self.prove(secret, message, proof)
+    }
+
+    fn boundData(self) octets.Octets {
+        const header = octets.FromText(self.header)
+        if !text.StartsWith(self.header, "p=") return header
+        joined(header, self.binding)
+    }
+
+    fn prove(
+        self,
+        secret Secret,
+        message String,
+        proof octets.Octets
+    ) Result<String, String> {
+        const data = octets.FromText(message)
+        var end = data.Len()
+        while data.At(end - 1) != 44 {
+            end -= 1
+        }
+        const plain = data.Part(0, end - 1).Text() else {
+            return .Err("the client has sent something else")
+        }
+        const all = self.bare + "," + self.challenge + "," + plain
+        const digest = secret.Digest
+        const signature = sign(digest, secret.StoredKey, all)
+        if proof.Len() != signature.Len() {
+            return .Err("the proof is wrong")
+        }
+        const key = kdf.Sum(digest, mixed(signature, proof))
+        if !isSame(key, secret.StoredKey) return .Err("the proof is wrong")
+        .Ok("v=" + encoded(sign(digest, secret.ServerKey, all)))
+    }
+}
+
+// Reads the first message of a client. `binding` is `Bound` when the server
+// has offered that, and `None` otherwise.
+fn Start(message String, binding Binding) Result<Server, String> {
+    startWith(message, binding, encoded(random()))
+}
+
+fn startWith(
+    message String,
+    binding Binding,
+    nonce String
+) Result<Server, String> {
+    const parts = partsOf(message)
+    if parts.Len() < 4 || partAt(parts, 1) != "" {
+        return .Err("the client has sent something else")
+    }
+    const start = partAt(parts, 0)
+    const problem = mismatch(start, binding)
+    if problem != "" return .Err(problem)
+    const name = valueAt(parts, 2, "n") else {
+        return .Err("the client has sent no name")
+    }
+    const user = unescaped(name) else {
+        return .Err("the name has a wrong escape")
+    }
+    const other = valueAt(parts, 3, "r") else {
+        return .Err("the client has sent no random number")
+    }
+    if other == "" return .Err("the client has sent no random number")
+    const data = octets.FromText(message)
+    const from = usize.From(text.ByteLen(start)) + 2
+    const bare = data.Part(from, data.Len()).Text() else {
+        return .Err("the client has sent something else")
+    }
+    .Ok(Server {
+        User = user
+        binding = copyBinding(binding)
+        header = start + ",,"
+        bare = bare
+        nonce = other + nonce
+        challenge = ""
+    })
+}
+
+fn joined(header octets.Octets, binding Binding) octets.Octets {
+    var out = header.Copy()
+    match binding {
+        Bound(link): {
+            out.Add(link.Data)
+        }
+        _: {}
+    }
+    out
+}
+
+// Compares what the client says about the binding with what was offered.
+fn mismatch(start String, binding Binding) String {
+    match binding {
+        Bound(link): {
+            if start == "y" {
+                return "somebody has changed the offer of the server"
+            }
+            if start == "n" || start == "p=" + link.Name return ""
+        }
+        _: {
+            if start == "n" || start == "y" return ""
+        }
+    }
+    "the client binds in a way that was not offered"
+}
+
+// Makes a secret that no password fits, for a name that is not known. The
+// same name and key give the same one, as a real user would have. The key
+// must stay secret and may be any bytes.
+fn Decoy(
+    digest kdf.Digest,
+    user String,
+    key octets.Octets,
+    rounds u64
+) Secret {
+    const salt = sign(digest, key, "salt " + user).Part(0, 18)
+    Secret {
+        Digest = digest
+        Salt = salt
+        Rounds = rounds
+        StoredKey = sign(digest, key, "stored " + user)
+        ServerKey = sign(digest, key, "server " + user)
+    }
+}

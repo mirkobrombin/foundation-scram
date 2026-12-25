@@ -1,0 +1,123 @@
+package scram
+
+import kdf
+import octets
+import std.concurrent
+import std.parse
+import std.text
+
+// The side that knows the password. It sends `First`, gives what comes back
+// to `Answer` and sends the result, and gives what comes then to `Check`.
+@concurrent.Transferable()
+struct Client {
+    digest kdf.Digest
+    password octets.Octets
+    binding Binding
+    bare String
+    nonce String
+    // Holds what the last message of the server must be, once it is known.
+    proof octets.Octets
+
+    // Returns the first message.
+    fn First(self) String {
+        headerOf(self.binding) + self.bare
+    }
+
+    // Takes the first message of the server, and returns the second one of
+    // the client. Fails when the server makes no sense, or asks for so many
+    // rounds that it would only keep the client busy.
+    fn Answer(&self, message String) Result<String, String> {
+        const parts = partsOf(message)
+        const nonce = valueAt(parts, 0, "r") else {
+            return .Err(refusal(message))
+        }
+        if !text.StartsWith(nonce, self.nonce) || nonce == self.nonce {
+            return .Err("the server answers to another login")
+        }
+        const salt = bytesAt(parts, 1, "s") else {
+            return .Err("the server has sent no salt")
+        }
+        const asked = valueAt(parts, 2, "i") else {
+            return .Err("the server has sent no number of rounds")
+        }
+        const rounds = parse.U64(asked) else {
+            return .Err("the server has sent no number of rounds")
+        }
+        if rounds == 0 || rounds > 10000000 {
+            return .Err("the server asks for a wrong number of rounds")
+        }
+        .Ok(self.finish(nonce, message, salt, rounds))
+    }
+
+    fn finish(
+        &self,
+        nonce String,
+        message String,
+        salt octets.Octets,
+        rounds u64
+    ) String {
+        const digest = self.digest
+        const size = kdf.Size(digest)
+        const key = kdf.FromPassword(
+            digest,
+            self.password,
+            salt,
+            rounds,
+            size
+        )
+        const mine = kdf.Hmac(digest, key, octets.FromText("Client Key"))
+        const server = kdf.Hmac(digest, key, octets.FromText("Server Key"))
+        const plain = "c=" + boundOf(self.binding) + ",r=" + nonce
+        const all = self.bare + "," + message + "," + plain
+        const signature = sign(digest, kdf.Sum(digest, mine), all)
+        self.proof = sign(digest, server, all)
+        plain + ",p=" + encoded(mixed(mine, signature))
+    }
+
+    // Takes the last message of the server. Only when this is well does the
+    // server know the password too.
+    fn Check(self, message String) Result<void, String> {
+        const parts = partsOf(message)
+        const found = bytesAt(parts, 0, "v") else {
+            return .Err(refusal(message))
+        }
+        if self.proof.IsEmpty() || !isSame(found, self.proof) {
+            return .Err("the server does not know the password")
+        }
+        .Ok
+    }
+}
+
+fn refusal(message String) String {
+    const reason = valueAt(partsOf(message), 0, "e") else {
+        return "the server has sent something else"
+    }
+    "the server refuses: " + reason
+}
+
+// Starts a login. Databases that know the name in another way want it empty.
+fn NewClient(
+    digest kdf.Digest,
+    user String,
+    password String,
+    binding Binding
+) Client {
+    clientWith(digest, user, password, binding, encoded(random()))
+}
+
+fn clientWith(
+    digest kdf.Digest,
+    user String,
+    password String,
+    binding Binding,
+    nonce String
+) Client {
+    Client {
+        digest = digest
+        password = prepared(password)
+        binding = copyBinding(binding)
+        bare = "n=" + escaped(user) + ",r=" + nonce
+        nonce = text.Copy(nonce)
+        proof = octets.New()
+    }
+}

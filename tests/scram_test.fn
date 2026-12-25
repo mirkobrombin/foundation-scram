@@ -1,0 +1,215 @@
+package scram
+
+import kdf
+import octets
+import std.fs
+import std.text
+import unicode
+import vec
+
+fn passed(outcome Result<String, String>) String {
+    match outcome {
+        Ok(words): text.Copy(words)
+        Err(reason): panic(reason)
+    }
+}
+
+fn reasonOf(outcome Result<String, String>) String {
+    match outcome {
+        Ok(words): "nothing"
+        Err(reason): text.Copy(reason)
+    }
+}
+
+fn isFine(outcome Result<void, String>) bool {
+    match outcome {
+        Ok: true
+        Err(reason): false
+    }
+}
+
+fn isRefused(message String) bool {
+    match Start(message, .None) {
+        Ok(server): false
+        Err(reason): true
+    }
+}
+
+test "the example of RFC 5802" {
+    const nonce = "fyko+d2lbbFgONRv9qkxdawL"
+    var client = clientWith(.SHA1, "user", "pencil", .None, nonce)
+    expect(client.First() == "n,,n=user,r=" + nonce)
+    const both = nonce + "3rfcNHYJY1ZVvWVs7j"
+    const first = "r=" + both + ",s=QSXCR+Q6sek8bf92,i=4096"
+    const last = passed(client.Answer(first))
+    const proof = "v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
+    expect(last == "c=biws,r=" + both + ",p=" + proof)
+    client.Check("v=rmF9pqV8S7suAoZWja4dJRkFsKQ=") else reason {
+        panic(reason)
+    }
+    expect(!isFine(client.Check("v=rmF9pqV8S7suAoZWja4dJRkFsKA=")))
+    expect(!isFine(client.Check("e=other-error")))
+}
+
+test "the example of RFC 7677" {
+    const nonce = "rOprNGfwEbeRWgbNEkqO"
+    var client = clientWith(.SHA256, "user", "pencil", .None, nonce)
+    const both = nonce + "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+    const first = "r=" + both + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    const last = passed(client.Answer(first))
+    const proof = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    expect(last == "c=biws,r=" + both + ",p=" + proof)
+    const wanted = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+    expect(isFine(client.Check(wanted)))
+}
+
+test "a secret of PostgreSQL is read" {
+    const written = "SCRAM-SHA-256$4096:ffJOc5PiASUR30OgW6fTzA==$" +
+        "eZPC89BZq/X4SDvVGZOa+lAbtkUISrRZWLL/4qk2N0k=:" +
+        "/UJD1GVOKg3jQE+dTVoawEXnBf0FDKXdPGGyq0LTvHg="
+    const secret = ParseSecret(written) else {
+        panic("no secret")
+    }
+    expect(secret.Text() == written && secret.Fits("pencil"))
+    expect(!secret.Fits("pencils") && secret.Copy().Fits("pencil"))
+    expect(ParseSecret("").IsNone() && ParseSecret("md5abc").IsNone())
+    expect(ParseSecret(text.Copy(written) + "A").IsNone())
+}
+
+// Logs in with both sides, and returns what went wrong.
+fn finish(
+    secret Secret,
+    password String,
+    ours Binding,
+    theirs Binding
+) String {
+    var client = NewClient(secret.Digest, "a=b,c", password, ours)
+    const started = Start(client.First(), theirs) else reason {
+        return reason
+    }
+    var server = started
+    expect(server.User == "a=b,c")
+    const answer = passed(client.Answer(server.Challenge(secret)))
+    const last = server.Finish(secret, answer) else reason {
+        return reason
+    }
+    client.Check(last) else reason {
+        return reason
+    }
+    ""
+}
+
+fn bound(name String, data String) Binding {
+    .Bound(link = Link { Name = text.Copy(name) Data = octets.FromText(data) })
+}
+
+test "both sides agree with every digest" {
+    for digest in [kdf.Digest.SHA1, kdf.Digest.SHA256, kdf.Digest.SHA512] {
+        const secret = NewSecret(digest, "pass wörd", 50)
+        expect(finish(secret, "pass wörd", .None, .None) == "")
+        const wrong = finish(secret, "pass word", .None, .None)
+        expect(wrong == "the proof is wrong")
+    }
+}
+
+test "a login is bound to its connection" {
+    const secret = NewSecret(.SHA256, "x", 10)
+    const name = "tls-server-end-point"
+    const here = bound(name, "one")
+    expect(finish(secret, "x", here, bound(name, "one")) == "")
+    const other = finish(secret, "x", here, bound(name, "two"))
+    expect(other == "the client has another connection")
+    const changed = finish(secret, "x", .Unoffered, here)
+    expect(changed == "somebody has changed the offer of the server")
+    expect(finish(secret, "x", .Unoffered, .None) == "")
+    expect(finish(secret, "x", .None, here) == "")
+    const kind = finish(secret, "x", bound("tls-unique", "one"), here)
+    expect(kind == "the client binds in a way that was not offered")
+}
+
+test "messages that make no sense are refused" {
+    var client = clientWith(.SHA256, "", "x", .None, "abc")
+    const wrong = [
+        "", "r=abc", "r=abc,s=QQ==,i=5", "r=abd1,s=QQ==,i=5",
+        "r=abc1,s=!,i=5", "r=abc1,s=QQ==,i=0", "r=abc1,s=QQ==,i=x",
+        "r=abc1,s=QQ==,i=99999999", "m=1,r=abc1,s=QQ==,i=5"
+    ]
+    for message in wrong {
+        expect(reasonOf(client.Answer(message)) != "nothing")
+    }
+    expect(!isFine(client.Check("v=")))
+    const refused = client.Answer("e=unknown-user")
+    expect(reasonOf(refused) == "the server refuses: unknown-user")
+    const starts = [
+        "", "n,,", "n,,n=a", "x,,n=a,r=b", "n,a=b,n=a,r=b", "n,,n==,r=b",
+        "n,,n=a,r=", "p=z,,n=a,r=b", "n,,m=1,n=a,r=b"
+    ]
+    for message in starts {
+        expect(isRefused(message))
+    }
+    const secret = NewSecret(.SHA256, "x", 10)
+    const begun = startWith("n,,n=a,r=b", .None, "c") else reason {
+        panic(reason)
+    }
+    var server = begun
+    expect(reasonOf(server.Finish(secret, "c=biws,r=bc,p=QQ==")) != "nothing")
+    discard server.Challenge(secret)
+    const ends = ["", "c=biws", "c=biws,r=bc", "c=biws,r=bd,p=QQ==", ",,"]
+    for message in ends {
+        expect(reasonOf(server.Finish(secret, message)) != "nothing")
+    }
+}
+
+test "unknown users look like others" {
+    const key = octets.FromText("key")
+    const one = Decoy(.SHA256, "anna", key, 4096)
+    const same = Decoy(.SHA256, "anna", key, 4096)
+    const other = Decoy(.SHA256, "bert", key, 4096)
+    expect(one.Text() == same.Text() && one.Text() != other.Text())
+    expect(one.Salt.Len() == NewSecret(.SHA256, "x", 1).Salt.Len())
+    expect(!one.Fits(""))
+}
+
+fn wordOf(data octets.Octets) String {
+    var out = vec.NewWords()
+    if data.At(0) == 45 return ""
+    var code u64 = 0
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte == 44 {
+            out.Push(code)
+            code = 0
+        } else {
+            code = code * 16 + digitOf(byte)
+        }
+        at += 1
+    }
+    out.Push(code)
+    unicode.FromCodes(out)
+}
+
+test "passwords are prepared as Python does" {
+    const all = fs.ReadTextSync("testdata/passwords.txt", 262144) else {
+        panic("cannot read the samples")
+    }
+    const data = octets.FromText(all)
+    var start usize = 0
+    var count = 0
+    while start < data.Len() {
+        const end = data.Find(10, start) else {
+            panic("no end")
+        }
+        const gap = data.Find(32, start) else {
+            panic("no gap")
+        }
+        const out = Prepare(wordOf(data.Part(start, gap)))
+        match out {
+            None: expect(data.At(gap + 1) == 33)
+            Some(word): expect(word == wordOf(data.Part(gap + 1, end)))
+        }
+        start = end + 1
+        count += 1
+    }
+    expect(count == 607)
+}

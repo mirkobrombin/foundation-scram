@@ -1,0 +1,113 @@
+package scram
+
+import octets
+import std.text
+import unicode
+import vec
+
+// Brings a password into the form that both sides use, with SASLprep of RFC
+// 4013: `ª` becomes `a`, and signs that nobody sees go away. Returns nothing
+// when it has signs that a password must not have, or mixes directions of
+// writing in a wrong way. Clients and servers then take it as it is.
+fn Prepare(password String) Option<String> {
+    const codes = unicode.Codes(password)
+    if isPlain(codes) return .Some(text.Copy(password))
+    const noise = nothings()
+    const gaps = spaces()
+    var kept = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        if isIn(code, gaps) {
+            kept.Push(32)
+        } else {
+            if !isIn(code, noise) {
+                kept.Push(code)
+            }
+        }
+        at += 1
+    }
+    // This comes first, for later versions of Unicode change some of them.
+    if hasAny(kept, unknowns()) return .None
+    const out = unicode.NFKC(unicode.FromCodes(kept))
+    if !isAllowed(unicode.Codes(out)) return .None
+    .Some(out)
+}
+
+fn prepared(password String) octets.Octets {
+    const out = Prepare(password) else {
+        return octets.FromText(password)
+    }
+    octets.FromText(out)
+}
+
+fn isPlain(codes vec.Words) bool {
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        if code < 32 || code > 126 return false
+        at += 1
+    }
+    true
+}
+
+fn hasAny(codes vec.Words, table String) bool {
+    var at usize = 0
+    while at < codes.Len() {
+        if isIn(codes.At(at), table) return true
+        at += 1
+    }
+    false
+}
+
+fn isAllowed(codes vec.Words) bool {
+    if hasAny(codes, forbidden()) return false
+    const right = rights()
+    const left = lefts()
+    var hasRight = false
+    var hasLeft = false
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        hasRight = hasRight || isIn(code, right)
+        hasLeft = hasLeft || isIn(code, left)
+        at += 1
+    }
+    if !hasRight return true
+    if hasLeft return false
+    const last = codes.At(codes.Len() - 1)
+    isIn(codes.At(0), right) && isIn(last, right)
+}
+
+// Looks for a sign in a table of `tables.fn`.
+fn isIn(code u64, table String) bool {
+    const size = text.ByteLen(table)
+    var end u64 = 0
+    var number u64 = 0
+    var isGap = true
+    var first u64 = 0
+    var at u64 = 0
+    while at < size && first <= code {
+        const byte = text.ByteAt(table, at) else {
+            return false
+        }
+        at += 1
+        if byte != 32 {
+            number = number * 16 + digitOf(byte)
+            continue
+        }
+        end += number
+        number = 0
+        if isGap {
+            first = end
+        }
+        if !isGap && code >= first && code <= end return true
+        isGap = !isGap
+    }
+    false
+}
+
+fn digitOf(byte u64) u64 {
+    if byte > 57 return byte - 87
+    byte - 48
+}
