@@ -1,0 +1,51 @@
+package scram
+
+import octets
+import std.fs
+
+fn hexOf(data octets.Octets) octets.Octets {
+    const words = data.Text() else {
+        panic("text")
+    }
+    const out = octets.FromHex(words) else {
+        panic("hex")
+    }
+    out
+}
+
+fn dataOf(binding Binding) String {
+    match binding {
+        Bound(link): {
+            expect(link.Name == "tls-server-end-point")
+            link.Data.Hex()
+        }
+        _: "-"
+    }
+}
+
+test "certificates are bound as OpenSSL does" {
+    const path = "testdata/certificates.txt"
+    const all = fs.ReadTextSync(path, 65536) else {
+        panic("cannot read the samples")
+    }
+    const data = octets.FromText(all)
+    var start usize = 0
+    var count = 0
+    while start < data.Len() {
+        const end = data.Find(10, start) else {
+            panic("no end")
+        }
+        const gap = data.Find(32, start) else {
+            panic("no gap")
+        }
+        const der = hexOf(data.Part(start, gap))
+        const wanted = data.Part(gap + 1, end).Text() else {
+            panic("text")
+        }
+        expect(dataOf(BindCertificate(der)) == wanted)
+        start = end + 1
+        count += 1
+    }
+    expect(count == 8)
+    expect(dataOf(BindCertificate(octets.FromText("x"))) == "-")
+}

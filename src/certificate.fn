@@ -1,0 +1,89 @@
+package scram
+
+import asn1
+import kdf
+import octets
+
+// Binds a login to the certificate of the server in the way
+// `tls-server-end-point` of RFC 5929. `certificate` holds its bytes in DER,
+// as the TLS connection gives them. Returns `None` for certificates that the
+// standard has no rule for, such as those signed with Ed25519.
+fn BindCertificate(certificate octets.Octets) Binding {
+    const digest = signerOf(certificate) else {
+        return .None
+    }
+    .Bound(
+        link = Link {
+        Name = "tls-server-end-point"
+        Data = kdf.Sum(digest, certificate)
+    }
+    )
+}
+
+// Returns the digest that a certificate was signed with, or SHA-256 in place
+// of the old ones.
+fn signerOf(certificate octets.Octets) Option<kdf.Digest> {
+    const document = asn1.Parse(certificate) else {
+        return .None
+    }
+    const algorithm = document.Item(document.Root(), 1) else {
+        return .None
+    }
+    const kind = document.Item(algorithm, 0) else {
+        return .None
+    }
+    const name = document.AsObject(kind) else {
+        return .None
+    }
+    if name == "1.2.840.113549.1.1.10" return pssOf(document, algorithm)
+    digestIn(name)
+}
+
+// The digest of RSA-PSS stands in its settings, and is SHA-1 without them.
+fn pssOf(
+    document asn1.Document,
+    algorithm asn1.Node
+) Option<kdf.Digest> {
+    const settings = document.Item(algorithm, 1) else {
+        return .Some(.SHA256)
+    }
+    const field = document.Tagged(settings, 0) else {
+        return .Some(.SHA256)
+    }
+    const digest = document.Item(field, 0) else {
+        return .None
+    }
+    const kind = document.Item(digest, 0) else {
+        return .None
+    }
+    const name = document.AsObject(kind) else {
+        return .None
+    }
+    digestIn(name)
+}
+
+fn digestIn(name String) Option<kdf.Digest> {
+    const short = [
+        "1.2.840.113549.1.1.4", "1.2.840.113549.1.1.5",
+        "1.2.840.113549.1.1.11", "1.2.840.10045.4.1",
+        "1.2.840.10045.4.3.2", "2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26"
+    ]
+    for one in short {
+        if one == name return .Some(.SHA256)
+    }
+    const middle = [
+        "1.2.840.113549.1.1.12", "1.2.840.10045.4.3.3",
+        "2.16.840.1.101.3.4.2.2"
+    ]
+    for one in middle {
+        if one == name return .Some(.SHA384)
+    }
+    const long = [
+        "1.2.840.113549.1.1.13", "1.2.840.10045.4.3.4",
+        "2.16.840.1.101.3.4.2.3"
+    ]
+    for one in long {
+        if one == name return .Some(.SHA512)
+    }
+    .None
+}
